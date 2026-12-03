@@ -8,18 +8,23 @@ hostname = client.app.coc.10086.cn
 # 中国移动 App autoLogin 整组模板捕获（多账号，xk 身份识别）
 ^https:\/\/client\.app\.coc\.10086\.cn\/biz-orange\/LN\/uamrandcodelogin\/autoLogin url script-request-body https://raw.githubusercontent.com/qq24163/hq/refs/heads/main/ydapp.js
 
+# checkUID 响应捕获（获取 clockIn 专用 uid）
+^https:\/\/client\.app\.coc\.10086\.cn\/biz-orange\/LN\/checkUIDAction\/checkUID url script-response-body https://raw.githubusercontent.com/qq24163/hq/refs/heads/main/ydapp.js
+
 -------------- 说明 --------------
-· 作用：抓 App 冷启动的 autoLogin 请求，提取整组续期模板 + xk（账号标识），
+· autoLogin：抓 App 冷启动的 autoLogin 请求，提取整组续期模板 + xk（账号标识），
   按 yd_accounts.json 的 {name, env} 格式存进 QX（键名 ydapp）。
+· checkUID：抓 checkUID 响应，解密提取 uid（clockIn 专用），通过 xk 匹配已有账号，
+  自动写入 env.YD_DL_UID。uid 是 clockIn 加密 loginCheck 的必填参数。
 · 多账号身份识别：**body**（autoLogin 请求体）——实测不同账号 body 不同、
   xk 是设备级共享（同机所有账号同一个 xk），所以 body 才是账号唯一标识。
-  同账号重抓 body 不变 → 原地更新；切号重抓 body 不同 → 自动新增。
-  兜底：body 票据轮换时，如果 xk 只匹配一条 → 也识别为同账号更新。
-· 用法：QX「应用数据」看 ydapp 的值（或看通知后剪贴板已复制完整数组），
+  同账号重抓 body 不变 -> 原地更新；切号重抓 body 不同 -> 自动新增。
+· 用法：QX [应用数据] 看 ydapp 的值（或看通知后剪贴板已复制完整数组），
   粘贴进 yd_accounts.json 账号列表，补上 YD_PHONE 手机号即可。
+· checkUID 触发：打开 App -> 进入 7日打卡活动页面，App 会自动调 checkUID。
 
 */
-// ydapp.js - 捕获中国移动 App autoLogin 模板（多账号，xk 身份识别）
+// ydapp.js - 捕获中国移动 App autoLogin 模板 + checkUID uid（多账号，xk 身份识别）
 (function() {
     'use strict';
 
@@ -43,7 +48,7 @@ hostname = client.app.coc.10086.cn
         0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16];
     var RSBOX = (function () { var r = new Array(256); for (var i = 0; i < 256; i++) r[SBOX[i]] = i; return r; })();
 
-    function expandKey(key) { // 16字节 → 176字节
+    function expandKey(key) {
         var w = new Array(176);
         for (var i = 0; i < 16; i++) w[i] = key[i];
         var rc = 1;
@@ -69,18 +74,14 @@ hostname = client.app.coc.10086.cn
     }
     function aesDecryptBlock(input, w) {
         var s = input.slice(0);
-        for (var i = 0; i < 16; i++) s[i] ^= w[160 + i];                        // AddRoundKey(10)
+        for (var i = 0; i < 16; i++) s[i] ^= w[160 + i];
         for (var round = 9; round >= 1; round--) {
-            // InvShiftRows
             var t;
             t = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t;
             t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
             t = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t;
-            // InvSubBytes
             for (var i = 0; i < 16; i++) s[i] = RSBOX[s[i]];
-            // AddRoundKey(round)
             for (var i = 0; i < 16; i++) s[i] ^= w[round * 16 + i];
-            // InvMixColumns
             for (var c = 0; c < 4; c++) {
                 var o = c * 4;
                 var a0 = s[o], a1 = s[o + 1], a2 = s[o + 2], a3 = s[o + 3];
@@ -90,14 +91,11 @@ hostname = client.app.coc.10086.cn
                 s[o + 3] = aesGmul(a0, 11) ^ aesGmul(a1, 13) ^ aesGmul(a2, 9)  ^ aesGmul(a3, 14);
             }
         }
-        // InvShiftRows
         var t;
         t = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t;
         t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
         t = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t;
-        // InvSubBytes
         for (var i = 0; i < 16; i++) s[i] = RSBOX[s[i]];
-        // AddRoundKey(0)
         for (var i = 0; i < 16; i++) s[i] ^= w[i];
         return s;
     }
@@ -116,14 +114,17 @@ hostname = client.app.coc.10086.cn
     function strToBytes(s) { var a = []; for (var i = 0; i < s.length; i++) a.push(s.charCodeAt(i) & 0xff); return a; }
     function bytesToStr(a) { var s = ''; for (var i = 0; i < a.length; i++) s += String.fromCharCode(a[i]); return s; }
 
-    // x-token = AES-CBC(xk + "_" + path + "_" + time + "_" + nonce)，首段即 xk
-    var APP_KEY = 'bAIgvwAuA4tbDr9d';
+    // ---- 通用 AES-128-CBC 解密（接受任意密钥/IV）----
+    var APP_KEY = 'bAIgvwAuA4tbDr9d';    // 请求密钥（解 x-token）
+    var APP_RES_KEY = 'GS7VelkJl5IT1uwQ'; // 响应密钥（解 checkUID 响应）
     var APP_IV = '9791027341711819';
-    function decodeXk(xtoken) {
+
+    function aesCbcDecryptStr(b64, keyStr, ivStr) {
         try {
-            var data = b64ToBytes(xtoken);
-            var w = expandKey(strToBytes(APP_KEY));
-            var out = [], prev = strToBytes(APP_IV);
+            var data = b64ToBytes(b64);
+            if (data.length === 0 || data.length % 16 !== 0) return '';
+            var w = expandKey(strToBytes(keyStr));
+            var out = [], prev = strToBytes(ivStr);
             for (var off = 0; off + 16 <= data.length; off += 16) {
                 var block = data.slice(off, off + 16);
                 var dec = aesDecryptBlock(block, w);
@@ -132,135 +133,246 @@ hostname = client.app.coc.10086.cn
             }
             var pad = out[out.length - 1];
             if (pad >= 1 && pad <= 16) out = out.slice(0, out.length - pad);
-            var plain = bytesToStr(out);
-            var xk = plain.split('_')[0];
-            console.log('[YDAPP] xk 解密成功: ' + xk.substring(0, 16) + '...');
-            return xk;
+            return bytesToStr(out);
         } catch (e) {
-            console.log('[YDAPP] xk 解密失败: ' + e);
             return '';
         }
     }
 
-    var TARGET_PATH = '/biz-orange/LN/uamrandcodelogin/autoLogin';
+    function decodeXk(xtoken) {
+        var plain = aesCbcDecryptStr(xtoken, APP_KEY, APP_IV);
+        if (!plain) { console.log('[YDAPP] xk 解密失败'); return ''; }
+        var xk = plain.split('_')[0];
+        console.log('[YDAPP] xk 解密成功: ' + xk.substring(0, 16) + '...');
+        return xk;
+    }
+
+    var AUTOLOGIN_PATH = '/biz-orange/LN/uamrandcodelogin/autoLogin';
+    var CHECKUID_PATH = '/biz-orange/LN/checkUIDAction/checkUID';
     var STORAGE_KEY = 'ydapp';
 
-    // 使用 $request.url 判断
-    if (!$request || $request.url.indexOf(TARGET_PATH) === -1) {
+    if (!$request) { $done({}); return; }
+
+    var url = $request.url || '';
+
+    // ================ autoLogin 请求处理 ================
+    if (url.indexOf(AUTOLOGIN_PATH) !== -1 && $request.body) {
+        handleAutoLogin();
         $done({});
         return;
     }
 
-    try {
-        var h = $request.headers || {};
-        // 头名大小写不定，统一小写扫描
-        function hd(name) {
-            for (var k in h) {
-                if (k.toLowerCase() === name) return h[k] || '';
-            }
-            return '';
-        }
-
-        var body = $request.body || '';
-        var xs = hd('xs');
-        var xtoken = hd('x-token');
-        var xtime = hd('x-time');
-        var xnonce = hd('x-nonce');
-
-        // 2026-12-03：整组请求头按 JSON 保存（与 --extract-har / patch_accounts.js 一致）。
-        // 旧版只存裸 UA，后端会拿 body 里的设备信息与请求头交叉校验，容易 RST / 拒绝换票。
-        var hdrObj = {};
-        for (var hk in h) {
-            var lk = hk.toLowerCase();
-            if (lk === 'host' || lk === 'content-length' || lk === 'cookie') continue;
-            if (h[hk]) hdrObj[hk] = String(h[hk]);
-        }
-
-        // 回放三件套 + body 缺一不可，缺了存了也白存
-        if (!body || !xs || !xtoken || !xtime || !xnonce) {
-            console.log('[YDAPP] 请求缺关键字段: body=' + (body ? '有' : '无')
-                + ' xs=' + (xs ? '有' : '无')
-                + ' x-token=' + (xtoken ? '有' : '无')
-                + ' x-time=' + (xtime ? '有' : '无')
-                + ' x-nonce=' + (xnonce ? '有' : '无'));
-            $done({});
-            return;
-        }
-
-        // 解密 xk（账号标识，跨 body 轮换稳定）
-        var xk = decodeXk(xtoken);
-
-        // 账号 env（与 patch_accounts.js 写入 yd_accounts.json 的字段完全一致，含 xk）
-        var env = {
-            'YD_PHONE': '',
-            'YD_XK': xk,
-            'YD_AUTOLOGIN_BODY': body,
-            'YD_AUTOLOGIN_XS': xs,
-            'YD_AUTOLOGIN_XTOKEN': xtoken,
-            'YD_AUTOLOGIN_XTIME': xtime,
-            'YD_AUTOLOGIN_XNONCE': xnonce,
-            'YD_AUTOLOGIN_XSIGN': hd('x-sign'),
-            'YD_AUTOLOGIN_QEN': hd('x-qen'),
-            'YD_AUTOLOGIN_COOKIE': hd('cookie'),
-            'YD_AUTOLOGIN_HEADERS': JSON.stringify(hdrObj),
-            'YD_SESSION_TICKET': '',
-            'YD_GROUP_CODES': ''
-        };
-
-        // ---- 多账号管理（body = 账号级唯一标识；xk 是设备级共享，不做身份用）----
-        var storedData = $prefs.valueForKey(STORAGE_KEY) || '[]';
-        var arr;
-        try { arr = JSON.parse(storedData); } catch (e) { arr = []; }
-        if (!Array.isArray(arr)) arr = [];
-
-        var idx = -1;
-        // body 不同 → 新账号；body 相同 → 同账号原地更新
-        for (var i = 0; i < arr.length; i++) {
-            if (arr[i] && arr[i].env && arr[i].env.YD_AUTOLOGIN_BODY === body) { idx = i; break; }
-        }
-
-        var isNew = (idx === -1);
-        var accountName;
-        var keepPhone = '';
-
-        if (isNew) {
-            accountName = '账号' + (arr.length + 1);
-            arr.push({ 'name': accountName, 'env': env });
-            idx = arr.length - 1;
-        } else {
-            accountName = arr[idx].name || ('账号' + (idx + 1));
-            keepPhone = (arr[idx].env && arr[idx].env.YD_PHONE) || '';   // 手机号保留原值
-            env.YD_PHONE = keepPhone;
-            arr[idx].env = env;
-        }
-
-        $prefs.setValueForKey(JSON.stringify(arr, null, 2), STORAGE_KEY);
-
-        // 发送通知
-        var action = isNew ? '已添加' : '已更新';
-        var title = '✅ 中国移动模板' + action;
-        var subtitle = accountName + '（共 ' + arr.length + ' 个账号）'
-            + (xk ? ' xk=' + xk.substring(0, 8) + '…' : '');
-        var message = 'body ' + body.length + ' 字符，xs=' + xs.substring(0, 8) + '…';
-        if (!keepPhone) {
-            message += '\n⚠️ 记得补 YD_PHONE 手机号';
-        }
-
-        $notify(title, subtitle, message);
-
-        // 复制完整账号数组（yd_accounts.json 格式，可直接粘贴）
-        if (typeof $tool !== 'undefined' && $tool.copy) {
-            $tool.copy(JSON.stringify(arr, null, 2));
-            console.log('[YDAPP] 完整账号数组已复制到剪贴板');
-        }
-
-        console.log('[YDAPP] ' + accountName + ' 模板已保存，当前共 ' + arr.length + ' 个账号');
-        console.log('[YDAPP] body: ' + body.substring(0, 50) + '...');
-        console.log('[YDAPP] xk: ' + xk);
-
-    } catch (error) {
-        console.log('[YDAPP] 错误: ' + error);
+    // ================ checkUID 响应处理 ================
+    if (url.indexOf(CHECKUID_PATH) !== -1 && typeof $response !== 'undefined') {
+        handleCheckUid();
+        $done({});
+        return;
     }
 
     $done({});
+
+    // ================ autoLogin 处理函数 ================
+    function handleAutoLogin() {
+        try {
+            var h = $request.headers || {};
+            function hd(name) {
+                for (var k in h) {
+                    if (k.toLowerCase() === name) return h[k] || '';
+                }
+                return '';
+            }
+
+            var body = $request.body || '';
+            var xs = hd('xs');
+            var xtoken = hd('x-token');
+            var xtime = hd('x-time');
+            var xnonce = hd('x-nonce');
+
+            var hdrObj = {};
+            for (var hk in h) {
+                var lk = hk.toLowerCase();
+                if (lk === 'host' || lk === 'content-length' || lk === 'cookie') continue;
+                if (h[hk]) hdrObj[hk] = String(h[hk]);
+            }
+
+            if (!body || !xs || !xtoken || !xtime || !xnonce) {
+                console.log('[YDAPP] autoLogin 请求缺关键字段: body=' + (body ? '有' : '无')
+                    + ' xs=' + (xs ? '有' : '无')
+                    + ' x-token=' + (xtoken ? '有' : '无')
+                    + ' x-time=' + (xtime ? '有' : '无')
+                    + ' x-nonce=' + (xnonce ? '有' : '无'));
+                return;
+            }
+
+            var xk = decodeXk(xtoken);
+
+            var env = {
+                'YD_PHONE': '',
+                'YD_XK': xk,
+                'YD_AUTOLOGIN_BODY': body,
+                'YD_AUTOLOGIN_XS': xs,
+                'YD_AUTOLOGIN_XTOKEN': xtoken,
+                'YD_AUTOLOGIN_XTIME': xtime,
+                'YD_AUTOLOGIN_XNONCE': xnonce,
+                'YD_AUTOLOGIN_XSIGN': hd('x-sign'),
+                'YD_AUTOLOGIN_QEN': hd('x-qen'),
+                'YD_AUTOLOGIN_COOKIE': hd('cookie'),
+                'YD_AUTOLOGIN_HEADERS': JSON.stringify(hdrObj),
+                'YD_SESSION_TICKET': '',
+                'YD_GROUP_CODES': ''
+            };
+
+            var storedData = $prefs.valueForKey(STORAGE_KEY) || '[]';
+            var arr;
+            try { arr = JSON.parse(storedData); } catch (e) { arr = []; }
+            if (!Array.isArray(arr)) arr = [];
+
+            var idx = -1;
+            for (var i = 0; i < arr.length; i++) {
+                if (arr[i] && arr[i].env && arr[i].env.YD_AUTOLOGIN_BODY === body) { idx = i; break; }
+            }
+            // 兜底：xk 只匹配一条时也识别为同账号
+            if (idx === -1 && xk) {
+                var xkMatches = [];
+                for (var i = 0; i < arr.length; i++) {
+                    if (arr[i] && arr[i].env && arr[i].env.YD_XK === xk) xkMatches.push(i);
+                }
+                if (xkMatches.length === 1) idx = xkMatches[0];
+            }
+
+            var isNew = (idx === -1);
+            var accountName;
+            var keepPhone = '';
+            var keepUid = '';
+
+            if (isNew) {
+                accountName = '账号' + (arr.length + 1);
+                arr.push({ 'name': accountName, 'env': env });
+                idx = arr.length - 1;
+            } else {
+                accountName = arr[idx].name || ('账号' + (idx + 1));
+                keepPhone = (arr[idx].env && arr[idx].env.YD_PHONE) || '';
+                keepUid = (arr[idx].env && arr[idx].env.YD_DL_UID) || '';
+                env.YD_PHONE = keepPhone;
+                if (keepUid) env.YD_DL_UID = keepUid;
+                arr[idx].env = env;
+            }
+
+            $prefs.setValueForKey(JSON.stringify(arr, null, 2), STORAGE_KEY);
+
+            var action = isNew ? '已添加' : '已更新';
+            var title = '✅ 中国移动模板' + action;
+            var subtitle = accountName + '（共 ' + arr.length + ' 个账号）'
+                + (xk ? ' xk=' + xk.substring(0, 8) + '…' : '');
+            var message = 'body ' + body.length + ' 字符，xs=' + xs.substring(0, 8) + '…';
+            if (!keepPhone) message += '\n⚠️ 记得补 YD_PHONE 手机号';
+
+            $notify(title, subtitle, message);
+
+            if (typeof $tool !== 'undefined' && $tool.copy) {
+                $tool.copy(JSON.stringify(arr, null, 2));
+                console.log('[YDAPP] 完整账号数组已复制到剪贴板');
+            }
+
+            console.log('[YDAPP] ' + accountName + ' 模板已保存，当前共 ' + arr.length + ' 个账号');
+
+        } catch (error) {
+            console.log('[YDAPP] autoLogin 错误: ' + error);
+        }
+    }
+
+    // ================ checkUID 响应处理函数 ================
+    function handleCheckUid() {
+        try {
+            var respBody = '';
+            if ($response && $response.body) respBody = $response.body;
+            if (!respBody) {
+                console.log('[YDAPP] checkUID 响应体为空');
+                return;
+            }
+
+            // checkUID 响应是 AES-128-CBC 加密的 base64，用 res 密钥解密
+            var dec = aesCbcDecryptStr(respBody.replace(/\s/g, ''), APP_RES_KEY, APP_IV);
+            if (!dec) {
+                console.log('[YDAPP] checkUID 响应解密失败，body长度=' + respBody.length);
+                return;
+            }
+
+            var json;
+            try { json = JSON.parse(dec); } catch (e) {
+                console.log('[YDAPP] checkUID 解密后非 JSON: ' + dec.substring(0, 120));
+                return;
+            }
+
+            var retCode = String(json.retCode || '');
+            if (!/^0+$/.test(retCode)) {
+                console.log('[YDAPP] checkUID retCode=' + retCode + ' ' + (json.retDesc || ''));
+                return;
+            }
+
+            // 提取 uid（rspBody 可能是 JSON 字符串、对象或纯字符串）
+            var rspBody = json.rspBody;
+            var uid = '';
+            if (typeof rspBody === 'string') {
+                try { var rb = JSON.parse(rspBody); uid = rb.uid || rb.data || rb.UID || ''; } catch (e) { uid = rspBody; }
+            } else if (rspBody && typeof rspBody === 'object') {
+                uid = rspBody.uid || rspBody.data || rspBody.UID || '';
+            }
+
+            if (!uid) {
+                console.log('[YDAPP] checkUID 响应无 uid，rspBody=' + (typeof rspBody === 'string' ? rspBody.substring(0, 100) : JSON.stringify(rspBody).substring(0, 100)));
+                return;
+            }
+
+            uid = String(uid);
+            console.log('[YDAPP] checkUID uid 提取成功: ' + uid.substring(0, 28) + '... (长度=' + uid.length + ')');
+
+            // 从请求头 x-token 解密 xk，匹配账号
+            var h = $request.headers || {};
+            function hd(name) {
+                for (var k in h) {
+                    if (k.toLowerCase() === name) return h[k] || '';
+                }
+                return '';
+            }
+            var xk = decodeXk(hd('x-token'));
+
+            // 存到 $prefs，匹配已有账号
+            var storedData = $prefs.valueForKey(STORAGE_KEY) || '[]';
+            var arr;
+            try { arr = JSON.parse(storedData); } catch (e) { arr = []; }
+            if (!Array.isArray(arr)) arr = [];
+
+            var matchedIdx = -1;
+            if (xk) {
+                for (var i = 0; i < arr.length; i++) {
+                    if (arr[i] && arr[i].env && arr[i].env.YD_XK === xk) {
+                        matchedIdx = i;
+                        break;
+                    }
+                }
+            }
+
+            if (matchedIdx >= 0) {
+                arr[matchedIdx].env = arr[matchedIdx].env || {};
+                arr[matchedIdx].env.YD_DL_UID = uid;
+                $prefs.setValueForKey(JSON.stringify(arr, null, 2), STORAGE_KEY);
+                var accName = arr[matchedIdx].name || ('账号' + (matchedIdx + 1));
+                $notify('✅ 中国移动 uid 已捕获', accName + ' (xk=' + (xk || '').substring(0, 8) + '…)', 'uid=' + uid.substring(0, 24) + '… (' + uid.length + ' 字符)\n已自动写入 YD_DL_UID');
+                if (typeof $tool !== 'undefined' && $tool.copy) {
+                    $tool.copy(JSON.stringify(arr, null, 2));
+                }
+                console.log('[YDAPP] checkUID uid 已更新到 ' + accName);
+            } else {
+                // 没匹配到账号，单独存备用
+                $prefs.setValueForKey(uid, 'ydapp_uid_' + (xk || 'unknown'));
+                $notify('⚠️ 中国移动 uid 已捕获但未匹配账号', 'xk=' + (xk || '').substring(0, 12) + '…', 'uid=' + uid.substring(0, 24) + '…\n请先抓 autoLogin 模板后再打开 7日打卡页面');
+                console.log('[YDAPP] checkUID uid 未匹配账号，已单独存储');
+            }
+
+        } catch (error) {
+            console.log('[YDAPP] checkUID 错误: ' + error);
+        }
+    }
+
 })();
