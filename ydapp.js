@@ -167,6 +167,15 @@ hostname = client.app.coc.10086.cn
         var xtime = hd('x-time');
         var xnonce = hd('x-nonce');
 
+        // 2026-12-03：整组请求头按 JSON 保存（与 --extract-har / patch_accounts.js 一致）。
+        // 旧版只存裸 UA，后端会拿 body 里的设备信息与请求头交叉校验，容易 RST / 拒绝换票。
+        var hdrObj = {};
+        for (var hk in h) {
+            var lk = hk.toLowerCase();
+            if (lk === 'host' || lk === 'content-length' || lk === 'cookie') continue;
+            if (h[hk]) hdrObj[hk] = String(h[hk]);
+        }
+
         // 回放三件套 + body 缺一不可，缺了存了也白存
         if (!body || !xs || !xtoken || !xtime || !xnonce) {
             console.log('[YDAPP] 请求缺关键字段: body=' + (body ? '有' : '无')
@@ -193,7 +202,7 @@ hostname = client.app.coc.10086.cn
             'YD_AUTOLOGIN_XSIGN': hd('x-sign'),
             'YD_AUTOLOGIN_QEN': hd('x-qen'),
             'YD_AUTOLOGIN_COOKIE': hd('cookie'),
-            'YD_AUTOLOGIN_HEADERS': hd('user-agent'),
+            'YD_AUTOLOGIN_HEADERS': JSON.stringify(hdrObj),
             'YD_SESSION_TICKET': '',
             'YD_GROUP_CODES': ''
         };
